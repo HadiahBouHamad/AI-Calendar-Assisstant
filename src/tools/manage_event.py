@@ -32,6 +32,36 @@ def _attendees(emails: Optional[list[str]]) -> list[dict]:
     return [{"email": e.strip()} for e in emails or [] if e and e.strip()]
 
 
+def _field_value(field: dict) -> str:
+    """'dateTime' or 'date' value of a Calendar API start/end object."""
+    return field.get("dateTime") or field.get("date")
+
+
+def _find_conflicts(start: str, end: str, exclude_id: Optional[str] = None) -> list[dict]:
+    """Busy events overlapping [start, end), optionally ignoring the event being moved."""
+    events = list_events(to_rfc3339(start), to_rfc3339(end))
+    return [
+        simplify_event(e)
+        for e in events
+        if e.get("status") != "cancelled"
+        and e.get("transparency") != "transparent"  # marked as "free"
+        and not (exclude_id and exclude_id in (e.get("id"), e.get("recurringEventId")))
+    ]
+
+
+def _check_range(start: str, end: str) -> Optional[str]:
+    """Error message if the end is not after the start, else None."""
+    if datetime.fromisoformat(to_rfc3339(end)) <= datetime.fromisoformat(to_rfc3339(start)):
+        return f"The end ({end}) must be after the start ({start})."
+    return None
+
+
+_NOT_CONFIRMED = (
+    "NOTHING WAS CHANGED YET. Show this preview to the user (including any conflicts) and ask for an "
+    "explicit yes. Only after they confirm, call this tool again with the same arguments and confirmed=true."
+)
+
+
 @tool
 def check_availability(start_time: str, end_time: str) -> dict:
     """
@@ -46,15 +76,9 @@ def check_availability(start_time: str, end_time: str) -> dict:
         dict: {"available": bool, "conflicts": [events overlapping the slot, with their ids]}.
     """
     try:
-        events = list_events(to_rfc3339(start_time), to_rfc3339(end_time, end_of_day=True))
-        # Ignore cancelled events and those the user marked as "free" (transparent).
-        busy = [e for e in events if e.get("status") != "cancelled" and e.get("transparency") != "transparent"]
-        return {
-            "success": True,
-            "available": not busy,
-            "time_zone": get_calendar_timezone(),
-            "conflicts": [simplify_event(e) for e in busy],
-        }
+        end = end_time if len(end_time.strip()) > 10 else to_rfc3339(end_time, end_of_day=True)
+        busy = _find_conflicts(start_time, end)
+        return {"success": True, "available": not busy, "time_zone": get_calendar_timezone(), "conflicts": busy}
     except Exception as exc:
         return _error(exc)
 
@@ -108,9 +132,12 @@ def create_event(
     description: Optional[str] = None,
     location: Optional[str] = None,
     attendee_emails: Optional[list[str]] = None,
+    confirmed: bool = False,
 ) -> dict:
     """
     Create a new calendar event. Invitations are emailed to attendees.
+    Two-step: call with confirmed=false to get a preview (and conflicts), ask the user,
+    then call again with confirmed=true only after the user explicitly agrees.
 
     Args:
         summary (str): Event title.
@@ -119,11 +146,14 @@ def create_event(
         description (str, optional): Event notes/agenda.
         location (str, optional): Physical location or meeting link.
         attendee_emails (list[str], optional): Email addresses of the participants.
+        confirmed (bool): Set to true ONLY after the user explicitly confirmed this exact event.
 
     Returns:
-        dict: A dictionary containing the created event details.
+        dict: A preview awaiting confirmation, or the created event details.
     """
     try:
+        if error := _check_range(start_time, end_time):
+            return {"success": False, "error": error}
         body = {"summary": summary, "start": _time_field(start_time), "end": _time_field(end_time)}
         if description:
             body["description"] = description
@@ -131,6 +161,16 @@ def create_event(
             body["location"] = location
         if attendee_emails:
             body["attendees"] = _attendees(attendee_emails)
+
+        if not confirmed:
+            return {
+                "success": False,
+                "needs_confirmation": True,
+                "message": _NOT_CONFIRMED,
+                "action": "create",
+                "preview": simplify_event(body),
+                "conflicts": _find_conflicts(start_time, end_time),
+            }
 
         event = (
             get_service()
@@ -152,9 +192,15 @@ def update_event(
     description: Optional[str] = None,
     location: Optional[str] = None,
     attendee_emails: Optional[list[str]] = None,
+    confirmed: bool = False,
+    allow_conflicts: bool = False,
 ) -> dict:
     """
-    Update an existing calendar event. Only the fields you pass are changed.
+    Update an existing calendar event (rename, reschedule, change location/attendees...).
+    Only the fields you pass are changed.
+    Two-step: call with confirmed=false to get a before/after preview and, when the time changes,
+    the conflicting events. Ask the user, then call again with confirmed=true only after they explicitly agree.
+    A reschedule onto a busy slot is refused unless allow_conflicts=true (only if the user accepted the overlap).
 
     Args:
         event_id (str): The ID of the event to update (from check_availability or search_events).
@@ -165,11 +211,15 @@ def update_event(
         description (str, optional): New description.
         location (str, optional): New location.
         attendee_emails (list[str], optional): Full new list of attendee emails (replaces the existing list).
+        confirmed (bool): Set to true ONLY after the user explicitly confirmed these exact changes.
+        allow_conflicts (bool): Set to true ONLY if the user explicitly accepted overlapping with the conflicts shown.
 
     Returns:
-        dict: A dictionary containing the updated event details.
+        dict: A preview awaiting confirmation, a conflict refusal, or the updated event details.
     """
     try:
+        current = get_service().events().get(calendarId=CALENDAR_ID, eventId=event_id).execute()
+
         patch: dict = {}
         if summary is not None:
             patch["summary"] = summary
@@ -179,7 +229,6 @@ def update_event(
             patch["end"] = _time_field(end_time)
         elif start_time and "dateTime" in patch["start"]:
             # Moving a timed event: keep its duration so the end isn't before the new start.
-            current = get_service().events().get(calendarId=CALENDAR_ID, eventId=event_id).execute()
             old_start, old_end = current["start"].get("dateTime"), current["end"].get("dateTime")
             if old_start and old_end:
                 duration = datetime.fromisoformat(old_end) - datetime.fromisoformat(old_start)
@@ -194,6 +243,34 @@ def update_event(
         if not patch:
             return {"success": False, "error": "No fields to update were provided."}
 
+        # Rescheduling: validate the new range and look for overlapping events.
+        conflicts: list[dict] = []
+        if "start" in patch or "end" in patch:
+            new_start = _field_value(patch.get("start", current["start"]))
+            new_end = _field_value(patch.get("end", current["end"]))
+            if error := _check_range(new_start, new_end):
+                return {"success": False, "error": error}
+            conflicts = _find_conflicts(new_start, new_end, exclude_id=event_id)
+
+        if not confirmed:
+            return {
+                "success": False,
+                "needs_confirmation": True,
+                "message": _NOT_CONFIRMED,
+                "action": "update",
+                "before": simplify_event(current),
+                "after": simplify_event({**current, **patch}),
+                "conflicts": conflicts,
+            }
+
+        if conflicts and not allow_conflicts:
+            return {
+                "success": False,
+                "error": "The new time overlaps other events; nothing was changed. Tell the user, suggest a free "
+                "slot (check_availability), or retry with allow_conflicts=true only if they accept the overlap.",
+                "conflicts": conflicts,
+            }
+
         event = (
             get_service()
             .events()
@@ -206,17 +283,29 @@ def update_event(
 
 
 @tool
-def delete_event(event_id: str) -> dict:
+def delete_event(event_id: str, confirmed: bool = False) -> dict:
     """
     Delete (cancel) a calendar event. Attendees are notified.
+    Two-step: call with confirmed=false to get the event to show the user, ask them,
+    then call again with confirmed=true only after they explicitly agree.
 
     Args:
         event_id (str): The ID of the event to delete (from check_availability or search_events).
+        confirmed (bool): Set to true ONLY after the user explicitly confirmed deleting this exact event.
 
     Returns:
-        dict: A dictionary indicating the success or failure of the deletion.
+        dict: A preview awaiting confirmation, or the result of the deletion.
     """
     try:
+        if not confirmed:
+            event = get_service().events().get(calendarId=CALENDAR_ID, eventId=event_id).execute()
+            return {
+                "success": False,
+                "needs_confirmation": True,
+                "message": _NOT_CONFIRMED,
+                "action": "delete",
+                "event": simplify_event(event),
+            }
         get_service().events().delete(calendarId=CALENDAR_ID, eventId=event_id, sendUpdates="all").execute()
         return {"success": True, "deleted_event_id": event_id}
     except Exception as exc:
