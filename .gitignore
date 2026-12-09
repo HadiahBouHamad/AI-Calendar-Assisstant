@@ -1,0 +1,9 @@
+# Secrets
+.env
+credentials.json
+token.json
+
+# Local stuff
+.venv/
+__pycache__/
+Reports/
