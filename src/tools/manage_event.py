@@ -1,5 +1,6 @@
 from datetime import date, datetime, timedelta
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from googleapiclient.errors import HttpError
 from langchain_core.tools import tool
@@ -50,11 +51,28 @@ def _find_conflicts(start: str, end: str, exclude_id: Optional[str] = None) -> l
 
 
 def _check_range(start: str, end: str) -> Optional[str]:
-    """Error message if the end is not after the start, else None."""
-    if datetime.fromisoformat(to_rfc3339(end)) <= datetime.fromisoformat(to_rfc3339(start)):
+    """Error message if the slot is in the past or the end is not after the start, else None."""
+    now = datetime.now(ZoneInfo(get_calendar_timezone()))
+    start_dt = datetime.fromisoformat(to_rfc3339(start))
+    is_past = start_dt.date() < now.date() if len(start.strip()) == 10 else start_dt < now
+    if is_past:
+        return (
+            f"The start ({start}) is in the past (now: {now.strftime('%A %Y-%m-%d %H:%M')}). Nothing was changed. "
+            "If the user named a weekday, they most likely mean its next occurrence (e.g. next week); "
+            "ask them which date they mean."
+        )
+    if datetime.fromisoformat(to_rfc3339(end)) <= start_dt:
         return f"The end ({end}) must be after the start ({start})."
     return None
 
+
+_CONFLICT_OPTIONS = (
+    "The new time overlaps the events in 'conflicts'. Name them to the user and ask them to choose: "
+    "1) keep both (move it; the meetings overlap), 2) cancel the existing meeting(s) and move it, "
+    "or 3) pick another free time. Their choice of 1 or 2 is the confirmation: "
+    "1 -> update_event(confirmed=true, allow_conflicts=true); "
+    "2 -> update_event(confirmed=true, allow_conflicts=true), then delete_event(confirmed=true) for each conflict."
+)
 
 _NOT_CONFIRMED = (
     "NOTHING WAS CHANGED YET. Show this preview to the user (including any conflicts) and ask for an "
@@ -200,7 +218,9 @@ def update_event(
     Only the fields you pass are changed.
     Two-step: call with confirmed=false to get a before/after preview and, when the time changes,
     the conflicting events. Ask the user, then call again with confirmed=true only after they explicitly agree.
-    A reschedule onto a busy slot is refused unless allow_conflicts=true (only if the user accepted the overlap).
+    If the new time overlaps other events, ask the user to choose: keep both, cancel the existing meeting(s)
+    (then delete them with delete_event), or pick another time. A reschedule onto a busy slot is refused
+    unless allow_conflicts=true.
 
     Args:
         event_id (str): The ID of the event to update (from check_availability or search_events).
@@ -212,7 +232,7 @@ def update_event(
         location (str, optional): New location.
         attendee_emails (list[str], optional): Full new list of attendee emails (replaces the existing list).
         confirmed (bool): Set to true ONLY after the user explicitly confirmed these exact changes.
-        allow_conflicts (bool): Set to true ONLY if the user explicitly accepted overlapping with the conflicts shown.
+        allow_conflicts (bool): Set to true ONLY if the user chose to keep both meetings or to cancel the existing one.
 
     Returns:
         dict: A preview awaiting confirmation, a conflict refusal, or the updated event details.
@@ -256,7 +276,7 @@ def update_event(
             return {
                 "success": False,
                 "needs_confirmation": True,
-                "message": _NOT_CONFIRMED,
+                "message": _CONFLICT_OPTIONS if conflicts else _NOT_CONFIRMED,
                 "action": "update",
                 "before": simplify_event(current),
                 "after": simplify_event({**current, **patch}),
@@ -266,8 +286,7 @@ def update_event(
         if conflicts and not allow_conflicts:
             return {
                 "success": False,
-                "error": "The new time overlaps other events; nothing was changed. Tell the user, suggest a free "
-                "slot (check_availability), or retry with allow_conflicts=true only if they accept the overlap.",
+                "error": "Nothing was changed. " + _CONFLICT_OPTIONS,
                 "conflicts": conflicts,
             }
 
